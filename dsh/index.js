@@ -1,8 +1,10 @@
-// dsh-deepseek-balance - Host half (v1.3.0).
+// dsh-deepseek-balance - Host half (v1.4.0).
 // Real-time DeepSeek account balance + official top-up entry.
 // v1.2: model-aware credential resolution (selected provider -> apiKeyEnv ref
 // from the settings providers table) and a per-day consumption baseline
 // persisted under ~/.dsh/dsh-balance-state.json.
+// v1.4: DSH 0.3 routes are explicitly authenticated owner-only, and every route
+// and timer is owned by the plugin effect so a reload leaves no stale handler.
 
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -75,8 +77,11 @@ export function apply(ctx) {
       console.error('[dsh-deepseek-balance] webServer unavailable; routes skipped')
       return
     }
-    registerRoutes(webServer, ctx)
-    armMidnightSnapshot(ctx)
+    registerRoutes(scope, webServer)
+    const disposeMidnight = armMidnightSnapshot(scope)
+    if (typeof scope.effect === 'function') {
+      scope.effect(() => disposeMidnight, 'dsh-deepseek-balance: midnight snapshot')
+    }
   })
 }
 
@@ -209,15 +214,24 @@ async function readJsonBody(req) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'))
 }
 
-let midnightTimer = null
 function armMidnightSnapshot(ctx) {
-  if (midnightTimer !== null) return
-  const now = Date.now()
-  const d = new Date(now)
-  const next = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 2)
-  const delay = Math.max(1000, next.getTime() - now)
-  midnightTimer = setTimeout(async () => {
-    midnightTimer = null
+  let timer = null
+  let stopped = false
+
+  function nextMidnightDelay() {
+    const now = Date.now()
+    const d = new Date(now)
+    const next = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 2)
+    return Math.max(1000, next.getTime() - now)
+  }
+
+  function schedule(delay) {
+    if (stopped) return
+    timer = setTimeout(run, Math.max(1000, delay))
+  }
+
+  async function run() {
+    timer = null
     let ok = false
     try {
       const found = await resolveKey(ctx)
@@ -242,23 +256,41 @@ function armMidnightSnapshot(ctx) {
         }
       }
     } catch (err) {}
-    if (ok) {
-      armMidnightSnapshot(ctx)
-    } else {
-      midnightTimer = setTimeout(() => {
-        midnightTimer = null
-        armMidnightSnapshot(ctx)
-      }, 60000)
+    if (stopped) return
+    if (ok) schedule(nextMidnightDelay())
+    else schedule(60000)
+  }
+
+  schedule(nextMidnightDelay())
+  return function () {
+    stopped = true
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
     }
-  }, delay)
+  }
 }
 
-function registerRoutes(webServer, ctx) {
-  webServer.register({
-    name: 'dsh-balance-config',
-    kind: 'exact',
-    path: '/dsh-balance/config',
-    handler: async (req, res) => {
+function registerRoutes(ctx, webServer) {
+  function route(path, handler) {
+    ctx.effect(
+      () => webServer.register({
+        kind: 'exact',
+        path,
+        auth: 'required',
+        handler: (req, res, peer) => {
+          if (peer === undefined || peer.principal === undefined || peer.principal.kind !== 'owner') {
+            json(res, 403, { error: 'owner access required' })
+            return
+          }
+          return handler(req, res)
+        },
+      }),
+      'dsh-deepseek-balance: ' + path,
+    )
+  }
+
+  route('/dsh-balance/config', async (req, res) => {
       try {
         if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
         const found = await resolveKey(ctx)
@@ -270,14 +302,9 @@ function registerRoutes(webServer, ctx) {
       } catch (err) {
         return json(res, 500, { error: String(err && err.message ? err.message : err) })
       }
-    },
   })
 
-  webServer.register({
-    name: 'dsh-balance-key',
-    kind: 'exact',
-    path: '/dsh-balance/key',
-    handler: async (req, res) => {
+  route('/dsh-balance/key', async (req, res) => {
       try {
         if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
         const body = await readJsonBody(req)
@@ -298,14 +325,9 @@ function registerRoutes(webServer, ctx) {
       } catch (err) {
         return json(res, 500, { error: String(err && err.message ? err.message : err) })
       }
-    },
   })
 
-  webServer.register({
-    name: 'dsh-balance-key-clear',
-    kind: 'exact',
-    path: '/dsh-balance/key/clear',
-    handler: async (req, res) => {
+  route('/dsh-balance/key/clear', async (req, res) => {
       try {
         if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
         sessionKey = ''
@@ -321,14 +343,9 @@ function registerRoutes(webServer, ctx) {
       } catch (err) {
         return json(res, 500, { error: String(err && err.message ? err.message : err) })
       }
-    },
   })
 
-  webServer.register({
-    name: 'dsh-balance-fetch',
-    kind: 'exact',
-    path: '/dsh-balance/fetch',
-    handler: async (req, res) => {
+  route('/dsh-balance/fetch', async (req, res) => {
       try {
         if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
         const found = await resolveKey(ctx)
@@ -346,20 +363,14 @@ function registerRoutes(webServer, ctx) {
       } catch (err) {
         return json(res, 500, { error: String(err && err.message ? err.message : err) })
       }
-    },
   })
 
-  webServer.register({
-    name: 'dsh-balance-topup',
-    kind: 'exact',
-    path: '/dsh-balance/topup',
-    handler: async (req, res) => {
+  route('/dsh-balance/topup', async (req, res) => {
       try {
         if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
         return json(res, 200, { topup: TOPUP_URL, apiKeys: API_KEYS_URL })
       } catch (err) {
         return json(res, 500, { error: String(err && err.message ? err.message : err) })
       }
-    },
   })
 }

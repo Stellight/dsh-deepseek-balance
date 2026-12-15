@@ -106,12 +106,13 @@ div:has(> div[data-slot="sidebar.footer.action"]) { flex-wrap: wrap; row-gap: 8p
         }, 'dsb: styles')
       }
       if (typeof ctx.inject !== 'function') return
+      var Balance = BalanceWidget(React)
       ctx.inject(['slots'], function (scope) {
         scope.slots.inject('sidebar.footer.action', function* () {
           yield scope.slots.register(
             { name: 'sidebar.footer.action', id: 'deepseek-balance-widget', order: -10, label: 'DeepSeek 余额' },
             function (props) {
-              return React.createElement(BalanceWidget(React), { wide: props !== undefined && props.wide === true })
+              return React.createElement(Balance, { wide: props !== undefined && props.wide === true })
             },
           )
         })
